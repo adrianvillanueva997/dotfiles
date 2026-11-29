@@ -4,7 +4,7 @@
   "defaultModel": "gpt-6.1-terra",
   "theme": "doom-metal",
   "quietStartup": "header",
-  "extensions": ["extensions/doom-welcome.ts"],
+  "extensions": ["extensions/doom-welcome.ts", "extensions/doom-thinking-peek.ts"],
   "packages": [
     "git:github.com/DietrichGebert/ponytail",
     "npm:@narumitw/pi-plan-mode",

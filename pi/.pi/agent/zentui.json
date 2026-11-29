@@ -33,7 +33,7 @@
     },
     "userMessages": {
       "enabled": true,
-      "style": "compact",
+      "style": "framed-copy-friendly",
       "colorSource": "theme"
     },
     "workingLine": {
