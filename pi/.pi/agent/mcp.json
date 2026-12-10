@@ -3,7 +3,10 @@
   "mcpServers": {
     "playwright": {
       "command": "sh",
-      "args": ["-c", "npx -y @playwright/mcp@latest install-browser chrome-for-testing >&2 && exec npx -y @playwright/mcp@latest --browser chromium"],
+      "args": [
+        "-c",
+        "npx -y @playwright/mcp@latest install-browser chrome-for-testing >&2 && exec npx -y @playwright/mcp@latest --browser chromium"
+      ],
       "description": "Automate and inspect web pages using Playwright.",
       "exposure": "deferred"
     },
@@ -24,6 +27,16 @@
         "Authorization": "!echo Bearer $(gh auth token)"
       },
       "exposure": "deferred"
+    },
+    "cloudflare-personal": {
+      "url": "https://mcp.cloudflare.com/mcp",
+      "exposure": "deferred",
+      "description": "Cloudflare API and documentation for personal account"
+    },
+    "cloudflare-tecnofreak": {
+      "url": "https://mcp.cloudflare.com/mcp",
+      "exposure": "deferred",
+      "description": "Cloudflare API and documentation for Tecnofreak account"
     }
   }
 }
