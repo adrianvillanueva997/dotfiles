@@ -4,7 +4,11 @@
   "defaultModel": "gpt-6.1-terra",
   "theme": "doom-metal",
   "quietStartup": "header",
-  "extensions": ["extensions/doom-welcome.ts", "extensions/doom-thinking-peek.ts"],
+  "extensions": [
+    "extensions/doom-welcome.ts",
+    "extensions/doom-thinking-peek.ts",
+    "extensions/subagent-cards.ts"
+  ],
   "packages": [
     "git:github.com/DietrichGebert/ponytail",
     "npm:@narumitw/pi-plan-mode",
@@ -15,7 +19,7 @@
     "npm:pi-subagents",
     "npm:openwiki"
   ],
-  "lastChangelogVersion": "1.8.0",
+  "lastChangelogVersion": "1.9.0",
   "deviceId": "65e323fa-dd21-42c9-922a-874f96ccb858",
   "extensionChangelogVersions": {
     "{\"source\":\"npm:@narumitw/pi-plan-mode\",\"scope\":\"user\"}": "0.65.0",

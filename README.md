@@ -7,6 +7,36 @@ Generally everything is self-managed by stow. The only exception is the `paccach
 sudo systemctl enable paccache.timer
 ```
 
+## VPS SSH key setup
+
+The SSH config in `ssh/.ssh/config` defines the `vps` alias and expects a private key at `~/.ssh/xiao`. Keys are machine-specific secrets and must not be committed or added to the dotfiles repository. Back up the private key securely if access must survive loss of this machine.
+
+On a new machine, first check for an existing key; **do not overwrite it**:
+
+```sh
+ls -l ~/.ssh/xiao ~/.ssh/xiao.pub
+```
+
+If those files do not exist and you want a new dedicated key, generate one and choose a passphrase:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/xiao -C "xiao@vps"
+```
+
+`~/.ssh/xiao` is the private key; `~/.ssh/xiao.pub` is the public key. Never share the private key or its passphrase. Install the public key on the server using the existing account password:
+
+```sh
+ssh-copy-id -i ~/.ssh/xiao.pub vps
+```
+
+Verify the server's host-key fingerprint through a trusted channel before accepting it on first connection. Keep your existing session open and test a new connection:
+
+```sh
+ssh -o IdentitiesOnly=yes vps
+```
+
+A key passphrase prompt is expected; successful login should not require the server account password. Run `exit` to disconnect. The alias requires the SSH config to be installed by the normal dotfiles setup. On a new machine, install that config before using the alias, or use the server address explicitly with `ssh-copy-id`. Do not disable password login until key access and a separate recovery method have been verified.
+
 ## Git hooks
 
 Install [prek](https://prek.j178.dev/), Node.js, and [pnpm](https://pnpm.io/),
