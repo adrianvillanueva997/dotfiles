@@ -69,7 +69,6 @@ zinit light paulirish/git-open
 
 # Exports
 export EDITOR=nvim
-export TERM=xterm-256color
 export PATH=/opt/homebrew/bin:$PATH
 
 # Initialize starship prompt
@@ -115,8 +114,8 @@ alias dex="docker exec -it"
 alias dps="docker ps -a"
 # safer: guard against empty input before xargs (portable on macOS)
 alias dsa='ids=$(docker ps -q); [ -n "$ids" ] && echo "$ids" | xargs docker stop'
-alias dcp='ids=$(docker ps -q); [ -n "$ids" ] && echo "$ids" | xargs docker container prune'
-alias dip='ids=$(docker ps -q); [ -n "$ids" ] && echo "$ids" | xargs docker image prune -a'
+alias dcp='docker container prune'
+alias dip='docker image prune -a'
 
 # Function to set the terminal window title to the current directory path
 set-window-title() {

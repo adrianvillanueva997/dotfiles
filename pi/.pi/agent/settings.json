@@ -10,6 +10,20 @@
     "extensions/subagent-cards.ts"
   ],
   "packages": [
+    {
+      "source": "git:github.com/github/awesome-copilot@661f6a79af554bc8dde726805b757a35b3a6224a",
+      "skills": ["skills/github-actions-efficiency/**"],
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    },
+    {
+      "source": "git:github.com/docker/skills@8dda0341f9789928a2bc94d76b5fa822500ad830",
+      "skills": ["skills/docker-build-strategies/**", "skills/docker-compose-patterns/**"],
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    },
     "git:github.com/DietrichGebert/ponytail",
     "npm:@narumitw/pi-plan-mode",
     "npm:@juicesharp/rpiv-ask-user-question",
