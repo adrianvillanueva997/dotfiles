@@ -1,6 +1,6 @@
 # Dotfiles
 
-Generally everything is self-managed by stow. The only exception is the `paccache` systemd timer.
+Generally everything is self-managed by stow. `make stow` does not adopt existing files: resolve conflicts manually before linking. `make restore` deliberately stops so backups can be inspected and restored manually without overwriting existing files. The only exception is the `paccache` systemd timer.
 
 ```text
 /etc/systemd/system/paccache.timer
@@ -72,10 +72,10 @@ ln -s ~/proyectos/personal/dotfiles/pi/.pi/agent/extensions/doom-diff ~/.pi/agen
 ln -s ~/proyectos/personal/dotfiles/pi/.pi/agent/pi-diff.json ~/.pi/agent/pi-diff.json
 ```
 
-Restart Pi or run `/reload`. Rebuild after changing the extension source. Do not
-run the general `make stow` after installing dependencies without first checking
-what it will link: its `--no-folding` option can traverse `node_modules` and
-`dist`. See `pi/.pi/agent/extensions/doom-diff/LOCAL.md` for maintenance notes.
+Restart Pi or run `/reload`. Rebuild after changing the extension source. The
+Stow configuration excludes `node_modules` and `dist`; inspect its dry-run output
+before linking on a new machine. See `pi/.pi/agent/extensions/doom-diff/LOCAL.md`
+for maintenance notes.
 
 ## Pi Doom todo panel
 

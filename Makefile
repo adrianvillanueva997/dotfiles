@@ -1,7 +1,8 @@
 # Dotfiles management using GNU Stow
-DOTFILES := $(HOME)/proyectos/personal/dotfiles
-BACKUP_DIR := $(HOME)/.dotfiles.bak
-STOW_FLAGS := --verbose --target=$(HOME) --dir=$(DOTFILES) --adopt --no-folding
+DOTFILES ?= $(CURDIR)
+BACKUP_DIR ?= $(HOME)/.dotfiles.bak
+PACKAGES := aerospace bat direnv fonts ghostty gitconfig lsd mise nvim pi ssh starship tmux wezterm zed zshrc
+STOW_FLAGS := --verbose --target=$(HOME) --dir=$(DOTFILES) --no-folding --ignore='(^|/)(node_modules|dist)(/|$$)'
 
 .PHONY: stow unstow restow backup restore help
 
@@ -24,16 +25,16 @@ backup:
 	done
 
 restore:
-	@echo "Restoring dotfiles from backup..."
-	@cp -rf $(BACKUP_DIR)/.* $(HOME)/ 2>/dev/null || true
+	@echo "Restore is manual: inspect $(BACKUP_DIR) and existing destinations first." >&2
+	@exit 1
 
-stow: backup
+stow:
 	@echo "Stowing dotfiles..."
-	@stow $(STOW_FLAGS) */ || (echo "Error: Stow failed"; exit 1)
+	@stow $(STOW_FLAGS) $(PACKAGES)
 
 unstow:
 	@echo "Removing dotfiles..."
-	@stow --delete $(STOW_FLAGS) */ || (echo "Error: Unstow failed"; exit 1)
+	@stow --delete $(STOW_FLAGS) $(PACKAGES)
 
 restow: unstow stow
 	@echo "Restowing dotfiles completed"

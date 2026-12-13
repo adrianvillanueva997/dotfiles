@@ -54,6 +54,24 @@ export function rememberTools(
   });
 }
 
+const activities: Record<string, string> = {
+  read: "Reading files",
+  grep: "Searching files",
+  find: "Finding files",
+  ls: "Listing files",
+  bash: "Running a command",
+  edit: "Editing files",
+  write: "Writing files",
+  web_search: "Searching the web",
+};
+
+function activityText(node: Node): string {
+  if (node.progressText) return clean(node.progressText);
+  const tool = node.activity?.currentTool;
+  if (tool) return activities[tool] ?? `Using ${clean(tool)}`;
+  return node.state === "running" ? "Working" : node.state;
+}
+
 type Paint = (state: string, line: string) => string;
 export function cardLines(
   nodes: Node[],
@@ -70,21 +88,20 @@ export function cardLines(
     return value + " ".repeat(Math.max(0, inner - visibleWidth(value)));
   };
   const lines = [" SUBAGENTS · /subagents-fleet for details"];
-  for (let i = 0; i < Math.min(nodes.length, 9); i += columns) {
-    const cards = nodes.slice(i, i + columns).map((node) => {
+  const active = nodes.filter(
+    (node) => !["complete", "completed", "failed", "rejected", "stopped"].includes(node.state),
+  );
+  const finished = nodes.filter((node) =>
+    ["complete", "completed", "failed", "rejected", "stopped"].includes(node.state),
+  );
+  for (let i = 0; i < Math.min(active.length, 9); i += columns) {
+    const cards = active.slice(i, Math.min(i + columns, 9)).map((node) => {
       const end = node.endedAt ?? now;
       const elapsed =
         node.startedAt !== undefined
           ? ` · ${Math.max(0, Math.floor((end - node.startedAt) / 1000))}s`
           : "";
-      const activity = node.activity?.currentTool
-        ? `Now: ${node.activity.currentTool}`
-        : node.progressText ||
-          (node.lastTool
-            ? `Last seen: ${node.lastTool}`
-            : node.state === "running"
-              ? "Working"
-              : node.state);
+      const activity = activityText(node);
       const counts =
         node.activity?.toolCount !== undefined ? ` · ${node.activity.toolCount} tools` : "";
       const goal = node.goal || (node.agent && node.label !== node.agent ? node.label : "");
@@ -106,7 +123,17 @@ export function cardLines(
     });
     for (let row = 0; row < 5; row++) lines.push(cards.map((card) => card[row]).join(" "));
   }
-  if (nodes.length > 9) lines.push(` +${nodes.length - 9} more · /subagents-fleet`);
+  if (active.length > 9) lines.push(` +${active.length - 9} more · /subagents-fleet`);
+  for (const node of finished) {
+    const glyph = node.state === "complete" || node.state === "completed" ? "✓" : "✗";
+    const goal = node.goal || (node.agent && node.label !== node.agent ? node.label : "");
+    lines.push(
+      paint(
+        node.state,
+        ` ${glyph} ${clean(node.agent || node.label)} · ${node.state}${goal ? ` · ${clean(goal)}` : ""}`,
+      ),
+    );
+  }
   return lines.map((line) => truncateToWidth(line, width, "…"));
 }
 

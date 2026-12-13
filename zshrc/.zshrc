@@ -1,3 +1,6 @@
+# Add Homebrew before loading plugins that depend on it.
+export PATH=/opt/homebrew/bin:$PATH
+
 # Load compinit for autocompletion
 autoload -Uz compinit
 compinit
@@ -19,19 +22,17 @@ autoload -Uz _zinit
 (( ${+_comps} )) && _comps[zinit]=_zinit
 
 # Zinit plugins
-# Performance & caching (load early)
-zinit load "mroth/evalcache"
 zinit light mafredri/zsh-async
 
 # Core & language helpers
 zi light zdharma-continuum/zinit-annex-rust
 
-# Syntax highlighting & suggestions (early for UX)
-zinit light zdharma-continuum/fast-syntax-highlighting
-zinit load zsh-users/zsh-autosuggestions
-
 # Completion & UX
 zinit light Aloxaf/fzf-tab
+
+# Syntax highlighting & suggestions
+zinit light zdharma-continuum/fast-syntax-highlighting
+zinit load zsh-users/zsh-autosuggestions
 
 # History & navigation
 zinit load atuinsh/atuin
@@ -56,29 +57,23 @@ zinit snippet OMZP::git-auto-fetch
 zinit snippet OMZP::web-search
 zinit snippet OMZP::vscode
 
-zinit load "mroth/evalcache"
 # External / third-party plugins
 # Productivity & recommendations
 zinit light "MichaelAquilina/zsh-you-should-use"
-
-# Performance & caching
-zinit load "mroth/evalcache"
 
 # Git UX tools
 zinit light paulirish/git-open
 
 # Exports
 export EDITOR=nvim
-export PATH=/opt/homebrew/bin:$PATH
 
 # Initialize starship prompt
 eval "$(starship init zsh)"
 
 # Initialize other tools
-_evalcache direnv hook zsh
-_evalcache zoxide init zsh
-_evalcache mise activate zsh
-_evalcache atuin init zsh
+eval "$(direnv hook zsh)"
+eval "$(zoxide init zsh)"
+eval "$(mise activate zsh)"
 
 # Aliases
 alias vim="nvim"

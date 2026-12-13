@@ -5,6 +5,7 @@ font-size = 15
 # Theme settings
 theme = Material Darker 
 window-theme = dark
+minimum-contrast = 1.5
 
 # Shell integration features
 shell-integration-features = no-cursor,sudo,no-title
@@ -13,7 +14,13 @@ shell-integration-features = no-cursor,sudo,no-title
 cursor-style = bar
 mouse-hide-while-typing = true
 
+# Long-running command notifications
+notify-on-command-finish = unfocused
+notify-on-command-finish-after = 30s
+notify-on-command-finish-action = no-bell,notify
+
 # Window settings
+scrollback-limit-bytes = 100000000
 adjust-cell-height = 15%
 window-padding-balance = true
 window-save-state = always

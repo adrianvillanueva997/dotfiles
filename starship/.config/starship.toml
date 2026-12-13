@@ -52,6 +52,7 @@ style = "fg:#ff6b6b"
 # Status settings
 [status]
 disabled = false
+map_symbol = true
 format = "[$symbol $status]($style)"
 symbol = ""
 signal_symbol = ""
@@ -63,7 +64,7 @@ not_executable_symbol = ""
 [cmd_duration]
 disabled = false
 min_time = 500                   # Show durations for commands >500ms
-show_milliseconds = false
+show_milliseconds = true
 format = " [ $duration](grey) "
 
 # Directory settings

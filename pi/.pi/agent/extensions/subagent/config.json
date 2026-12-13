@@ -1,3 +1,4 @@
 {
-  "asyncWidget": false
+  "asyncWidget": false,
+  "inlineToolDisplay": "summary"
 }

@@ -9,6 +9,7 @@ return {
   --   "nvim-telescope/telescope.nvim"
   -- },
   opts = {
+    auto_activate_venv = false,
     picker_integration = true,
   },
 }
