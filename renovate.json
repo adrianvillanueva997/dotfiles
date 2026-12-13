@@ -6,7 +6,7 @@
       "customType": "regex",
       "managerFilePatterns": ["/^pi/\\.pi/agent/settings\\.json$/"],
       "matchStrings": [
-        "git:github\\.com/(?<depName>github/awesome-copilot|docker/skills)@(?<currentDigest>[a-f0-9]{40})"
+        "git:github\\.com/(?<depName>github/awesome-copilot|docker/skills|coreyhaines31/marketingskills)@(?<currentDigest>[a-f0-9]{40})"
       ],
       "datasourceTemplate": "git-refs",
       "packageNameTemplate": "https://github.com/{{{depName}}}",
@@ -19,7 +19,8 @@
       "matchDatasources": ["git-refs"],
       "matchPackageNames": [
         "https://github.com/github/awesome-copilot",
-        "https://github.com/docker/skills"
+        "https://github.com/docker/skills",
+        "https://github.com/coreyhaines31/marketingskills"
       ],
       "schedule": ["* 0-3 1 * *"]
     }

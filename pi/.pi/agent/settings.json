@@ -24,6 +24,12 @@
       "prompts": [],
       "themes": []
     },
+    {
+      "source": "git:github.com/coreyhaines31/marketingskills@64d38bd2457a813a7c8db1f2f7d0a0cd87bdecb1",
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    },
     "git:github.com/DietrichGebert/ponytail",
     "npm:@narumitw/pi-plan-mode",
     "npm:@juicesharp/rpiv-ask-user-question",
