@@ -30,6 +30,13 @@
       "prompts": [],
       "themes": []
     },
+    {
+      "source": "git:github.com/heydamir/unslop@896748a3220f50b16070b065941d9abba9e9b4f3",
+      "skills": ["skills/unslop/**"],
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    },
     "git:github.com/DietrichGebert/ponytail",
     "npm:@narumitw/pi-plan-mode",
     "npm:@juicesharp/rpiv-ask-user-question",
@@ -37,7 +44,8 @@
     "npm:@narumitw/pi-usage",
     "npm:pi-zentui",
     "npm:pi-subagents",
-    "npm:openwiki"
+    "npm:openwiki",
+    "git:github.com/emilkowalski/skills"
   ],
   "lastChangelogVersion": "1.10.0",
   "deviceId": "65e323fa-dd21-42c9-922a-874f96ccb858",
