@@ -1,8 +1,11 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -19,6 +22,7 @@ type Node = {
   model?: string;
   tokens?: number;
   stale?: boolean;
+  lastVerifiedAt?: number;
   foregroundEnded?: boolean;
   parent?: string;
   lastTool?: string;
@@ -77,6 +81,59 @@ const terminal = new Set([
   "aborted",
 ]);
 const failure = new Set(["failed", "rejected", "partial"]);
+const LIMIT = 200;
+const RECONCILE_MS = 30000;
+const text = (value: unknown) => (typeof value === "string" ? value.slice(0, 4096) : undefined);
+function validNode(
+  value: unknown,
+  depth = 0,
+  budget = { remaining: LIMIT, invalid: false },
+): Node | undefined {
+  if (depth > 8) {
+    budget.invalid = true;
+    return undefined;
+  }
+  if (budget.remaining-- <= 0) return undefined;
+  if (!value || typeof value !== "object") {
+    budget.invalid = true;
+    return undefined;
+  }
+  const n = value as Record<string, any>;
+  if (
+    typeof n.kind !== "string" ||
+    typeof n.label !== "string" ||
+    typeof n.state !== "string" ||
+    (n.children !== undefined && !Array.isArray(n.children))
+  ) {
+    budget.invalid = true;
+    return undefined;
+  }
+  const number = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const a = n.activity && typeof n.activity === "object" ? n.activity : {};
+  return {
+    id: text(n.id),
+    kind: text(n.kind)!,
+    label: text(n.label)!,
+    state: text(n.state)!,
+    agent: text(n.agent),
+    model: text(n.model),
+    progressText: text(n.progressText),
+    startedAt: number(n.startedAt),
+    endedAt: number(n.endedAt),
+    activity: {
+      currentTool: text(a.currentTool),
+      toolCount: number(a.toolCount),
+      lastActivityAt: number(a.lastActivityAt),
+    },
+    children: Array.isArray(n.children)
+      ? (n.children
+          .slice(0, LIMIT)
+          .map((child: unknown) => validNode(child, depth + 1, budget))
+          .filter(Boolean) as Node[])
+      : undefined,
+  };
+}
 function clean(text: unknown): string {
   return typeof text === "string"
     ? Array.from(stripVTControlCharacters(text), (char) => {
@@ -158,10 +215,20 @@ export function cardLines(
     .filter((n) => n.state !== "paused" && (terminal.has(n.state) || n.endedAt !== undefined))
     .sort((a, b) => Number(failure.has(b.state)) - Number(failure.has(a.state)));
   const counts = `${active.filter((n) => state(n) === "running").length} running · ${active.filter((n) => state(n) === "queued").length} queued · ${finished.filter((n) => ["complete", "completed"].includes(n.state)).length} done · ${finished.filter((n) => failure.has(n.state)).length} failed`;
-  if (width < 24 || config.mode === "compact")
-    return [truncateToWidth(paint("accent", ` † THE LEGION · ${counts}`), width, "…")];
+  if (width < 24 || config.mode === "compact") {
+    const attention = [...active, ...finished].find((node) =>
+      ["stale", "paused", "blocked", "failed", "rejected", "partial"].includes(state(node)),
+    );
+    const summary = attention
+      ? `${state(attention)} ${clean(attention.agent || attention.label)} · ${counts}`
+      : counts;
+    return [truncateToWidth(paint("accent", ` † LEGION · ${summary}`), width, "…")];
+  }
   const lines = [paint("accent", " † THE LEGION · /subagents-fleet"), paint("dim", ` ${counts}`)];
-  const columns = width >= 72 ? Math.min(config.maxAgents, Math.floor((width + 1) / 36)) : 1;
+  const columns =
+    width >= 72
+      ? Math.max(1, Math.min(active.length || 1, config.maxAgents, Math.floor((width + 1) / 36)))
+      : 1;
   const cardWidth = Math.floor((width - columns + 1) / columns);
   const inner = cardWidth - 4;
   const fit = (text: string) => {
@@ -178,7 +245,7 @@ export function cardLines(
       const elapsed =
         node.startedAt === undefined
           ? ""
-          : ` · ${duration((node.endedAt ?? now) - node.startedAt)}`;
+          : ` · ${status === "stale" ? "last known " : ""}${duration((node.endedAt ?? (node.stale ? node.lastVerifiedAt : undefined) ?? now) - node.startedAt)}`;
       const activity =
         clean(node.progressText) ||
         (node.activity?.currentTool
@@ -210,23 +277,33 @@ export function cardLines(
       const row = (text: string, color: string) =>
         `${border("│")} ${paint(color, fit(text))} ${border("│")}`;
       const content: [string, string][] = [];
-      if (activity) content.push([activity, "muted"]);
-      if (goal) content.push([goal, "text"]);
+      const appendWrapped = (text: string, color: string, max: number) => {
+        const wrapped = wrapTextWithAnsi(text, inner);
+        for (const line of wrapped.slice(0, max)) content.push([line, color]);
+        if (wrapped.length > max && max > 0)
+          content[content.length - 1][0] = truncateToWidth(
+            content[content.length - 1][0] + "…",
+            inner,
+            "…",
+          );
+      };
+      if (goal) appendWrapped(goal, "text", 2);
+      if (activity) appendWrapped(activity, "muted", 2);
       for (const metric of metrics) {
         const last = content.at(-1);
         if (last?.[1] === "dim" && visibleWidth(`${last[0]} · ${metric}`) <= inner)
           last[0] += ` · ${metric}`;
-        else if (content.length < 3) content.push([metric, "dim"]);
+        else if (content.length < 5 && visibleWidth(metric) <= inner) content.push([metric, "dim"]);
       }
       return [
         border(`╭${"─".repeat(cardWidth - 2)}╮`),
         `${border("│")} ${clipped}${" ".repeat(Math.max(0, inner - visibleWidth(clipped)))} ${border("│")}`,
         ...content.map(([text, color]) => row(text, color)),
-        ...Array.from({ length: 3 - content.length }, () => row("", "dim")),
+        ...Array.from({ length: 5 - content.length }, () => row("", "dim")),
         border(`╰${"─".repeat(cardWidth - 2)}╯`),
       ];
     });
-    for (let row = 0; row < 6; row++) lines.push(cards.map((card) => card[row]).join(" "));
+    for (let row = 0; row < 8; row++) lines.push(cards.map((card) => card[row]).join(" "));
   }
   if (active.length > config.maxAgents)
     lines.push(` +${active.length - config.maxAgents} more · /subagents-fleet`);
@@ -265,6 +342,11 @@ export default function (pi: ExtensionAPI) {
   const foregroundEndedAt = new Map<string, Map<string, number>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let reconcile: ReturnType<typeof setTimeout> | undefined;
+  let foregroundDraw: ReturnType<typeof setTimeout> | undefined;
+  let requestRender: (() => void) | undefined;
+  let display: Node[] = [];
+  let lastVerifiedAt: number | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
   let replyTimeout: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -283,13 +365,14 @@ export default function (pi: ExtensionAPI) {
       if (retained.length) foreground.set(id, retained);
       else foreground.delete(id);
     }
-    const display = [...visibleRoots(roots, now, config), ...[...foreground.values()].flat()];
+    display = [...visibleRoots(roots, now, config), ...[...foreground.values()].flat()];
     if (!config.enabled || !display.length) {
       if (clock) clearInterval(clock);
       if (expiry) clearTimeout(expiry);
       clock = undefined;
       expiry = undefined;
-      ctx.ui.setWidget("subagent-cards", undefined);
+      if (requestRender) ctx.ui.setWidget("subagent-cards", undefined);
+      requestRender = undefined;
       return;
     }
     const running = display.some((node) => state(node) === "running");
@@ -318,18 +401,25 @@ export default function (pi: ExtensionAPI) {
     expiry = deadlines.length
       ? setTimeout(draw, Math.max(1, Math.min(...deadlines) - now))
       : undefined;
-    ctx.ui.setWidget("subagent-cards", (_tui, theme) => ({
-      render: (width) =>
-        cardLines(
-          display,
-          width,
-          Date.now(),
-          (color, line) => theme.fg(color as any, line),
-          config,
-          frame,
-        ),
-      invalidate() {},
-    }));
+    if (requestRender) {
+      requestRender();
+      return;
+    }
+    ctx.ui.setWidget("subagent-cards", (tui, theme) => {
+      requestRender = () => tui.requestRender();
+      return {
+        render: (width) =>
+          cardLines(
+            display,
+            width,
+            Date.now(),
+            (color, line) => theme.fg(color as any, line),
+            config,
+            frame,
+          ),
+        invalidate() {},
+      };
+    });
   };
   const schedule = () => {
     if (stopped || ctx?.mode !== "tui") return;
@@ -357,12 +447,22 @@ export default function (pi: ExtensionAPI) {
       if (replyTimeout) clearTimeout(replyTimeout);
       replyTimeout = undefined;
       inFlight = false;
+      const runs = reply?.data?.asyncSnapshot?.runs;
+      const budget = { remaining: LIMIT, invalid: false };
+      const valid = Array.isArray(runs)
+        ? (runs
+            .slice(0, LIMIT)
+            .map((node: unknown) => validNode(node, 0, budget))
+            .filter(Boolean) as Node[])
+        : [];
       const success =
-        reply?.success &&
+        reply?.success === true &&
         reply.data?.asyncSnapshot?.version === 1 &&
-        Array.isArray(reply.data.asyncSnapshot.runs);
+        Array.isArray(runs) &&
+        !budget.invalid;
       if (success) {
-        const next: Node[] = agentNodes(reply.data.asyncSnapshot.runs).map((node) => {
+        lastVerifiedAt = Date.now();
+        const next: Node[] = agentNodes(valid).map((node) => {
           const previous = roots.find((item) => item.id === node.id);
           return {
             ...node,
@@ -386,9 +486,21 @@ export default function (pi: ExtensionAPI) {
         roots = roots.map((node) => ({
           ...node,
           stale: true,
+          lastVerifiedAt,
           children: node.children?.map(markStale),
         }));
       draw();
+      if (reconcile) clearTimeout(reconcile);
+      reconcile = undefined;
+      if (
+        success &&
+        roots.some((node) => !terminal.has(node.state) && node.endedAt === undefined)
+      ) {
+        reconcile = setTimeout(() => {
+          reconcile = undefined;
+          schedule();
+        }, RECONCILE_MS);
+      }
       if (dirty) {
         dirty = false;
         schedule();
@@ -426,9 +538,22 @@ export default function (pi: ExtensionAPI) {
   ];
   pi.on("tool_execution_update", (event, context) => {
     if (stopped || context.mode !== "tui" || event.toolName !== "subagent") return;
-    const progress = (event.partialResult.details as { progress?: any[] } | undefined)?.progress;
-    if (!Array.isArray(progress) || !progress.length) return;
+    const incoming = (event.partialResult?.details as { progress?: any[] } | undefined)?.progress;
+    if (!Array.isArray(incoming)) return;
+    const progress = incoming
+      .slice(0, LIMIT)
+      .filter(
+        (p) =>
+          p &&
+          typeof p === "object" &&
+          Number.isSafeInteger(p.index) &&
+          p.index >= 0 &&
+          typeof p.agent === "string" &&
+          typeof p.status === "string",
+      );
+    if (!progress.length) return;
     ctx = context;
+    if (!foreground.has(event.toolCallId) && foreground.size >= LIMIT) return;
     const previous = foreground.get(event.toolCallId) ?? [];
     const endedAt = foregroundEndedAt.get(event.toolCallId) ?? new Map<string, number>();
     foregroundEndedAt.set(event.toolCallId, endedAt);
@@ -443,43 +568,73 @@ export default function (pi: ExtensionAPI) {
         .map((p) => ({
           kind: "step",
           id: String(p.index),
-          agent: p.agent,
-          label: p.agent || "agent",
-          goal: p.task,
-          state: p.status,
-          startedAt: typeof p.durationMs === "number" ? Date.now() - p.durationMs : undefined,
+          agent: text(p.agent),
+          label: text(p.agent) || "agent",
+          goal: text(p.task),
+          state: text(p.status)!,
+          startedAt:
+            typeof p.durationMs === "number" && Number.isFinite(p.durationMs) && p.durationMs >= 0
+              ? Date.now() - p.durationMs
+              : undefined,
           endedAt: terminal.has(p.status) ? endedAt.get(String(p.index)) : undefined,
-          progressText: p.progressText,
-          model: p.model,
-          tokens: typeof p.tokens === "number" ? p.tokens : undefined,
+          progressText: text(p.progressText),
+          model: text(p.model),
+          tokens:
+            typeof p.tokens === "number" && Number.isFinite(p.tokens) && p.tokens >= 0
+              ? p.tokens
+              : undefined,
           lastTool:
-            p.currentTool ||
-            p.recentTools?.at(-1)?.tool ||
+            text(p.currentTool) ||
+            (Array.isArray(p.recentTools) ? text(p.recentTools.at(-1)?.tool) : undefined) ||
             previous.find((node) => node.id === String(p.index))?.lastTool,
-          result: p.error,
+          result: text(p.error),
           activity: {
-            currentTool: p.currentTool,
-            toolCount: p.toolCount,
-            lastActivityAt: p.lastActivityAt,
+            currentTool: text(p.currentTool),
+            toolCount:
+              typeof p.toolCount === "number" && Number.isFinite(p.toolCount) && p.toolCount >= 0
+                ? p.toolCount
+                : undefined,
+            lastActivityAt:
+              typeof p.lastActivityAt === "number" &&
+              Number.isFinite(p.lastActivityAt) &&
+              p.lastActivityAt >= 0
+                ? p.lastActivityAt
+                : undefined,
           },
         })),
     );
 
-    draw();
+    if (!foregroundDraw)
+      foregroundDraw = setTimeout(() => {
+        foregroundDraw = undefined;
+        draw();
+      }, 100);
   });
   pi.on("tool_execution_end", (event) => {
     if (stopped || event.toolName !== "subagent") return;
-    const results = (event.result?.details as { results?: any[] } | undefined)?.results;
+    const incoming = (event.result?.details as { results?: any[] } | undefined)?.results;
+    const results = Array.isArray(incoming)
+      ? incoming
+          .slice(0, LIMIT)
+          .filter(
+            (r) => r && typeof r === "object" && Number.isSafeInteger(r.index) && r.index >= 0,
+          )
+      : [];
+    if (!foreground.has(event.toolCallId) && foreground.size >= LIMIT) return;
     const endedAt = foregroundEndedAt.get(event.toolCallId);
     foregroundEndedAt.delete(event.toolCallId);
     const nodes = foreground.get(event.toolCallId) ?? [];
     for (const result of Array.isArray(results) ? results : []) {
-      if (result.agent && !nodes.some((node) => node.id === String(result.index)))
+      if (
+        typeof result.agent === "string" &&
+        result.agent &&
+        !nodes.some((node) => node.id === String(result.index))
+      )
         nodes.push({
           kind: "step",
           id: String(result.index),
-          agent: result.agent,
-          label: result.agent,
+          agent: text(result.agent),
+          label: text(result.agent)!,
           state: "unknown",
         });
     }
@@ -492,7 +647,7 @@ export default function (pi: ExtensionAPI) {
             node.state !== "detached" &&
             !(
               Array.isArray(results) &&
-              results.find((item) => String(item.index) === node.id)?.detached
+              results.find((item) => String(item.index) === node.id)?.detached === true
             ),
         )
         .map((node) => {
@@ -500,15 +655,20 @@ export default function (pi: ExtensionAPI) {
             ? results.find((item) => String(item.index) === node.id)
             : undefined;
           const finalState = result
-            ? result.interrupted
+            ? result.interrupted === true
               ? "paused"
-              : result.stopped
+              : result.stopped === true
                 ? "stopped"
                 : result.acceptance?.status === "rejected"
                   ? "rejected"
-                  : result.timedOut || result.exitCode !== 0
+                  : result.timedOut === true ||
+                      (typeof result.exitCode === "number" &&
+                        Number.isFinite(result.exitCode) &&
+                        result.exitCode !== 0)
                     ? "failed"
-                    : "completed"
+                    : result.exitCode === 0
+                      ? "completed"
+                      : "unknown"
             : terminal.has(node.state)
               ? node.state
               : event.isError
@@ -517,7 +677,7 @@ export default function (pi: ExtensionAPI) {
           return {
             ...node,
             state: finalState,
-            result: result?.error || result?.finalOutput || node.result,
+            result: text(result?.error) || text(result?.finalOutput) || node.result,
             endedAt: node.endedAt ?? endedAt?.get(node.id!) ?? Date.now(),
             foregroundEnded: finalState === "paused",
           };
@@ -544,6 +704,11 @@ export default function (pi: ExtensionAPI) {
     if (replyTimeout) clearTimeout(replyTimeout);
     if (timer) clearTimeout(timer);
     if (retry) clearTimeout(retry);
+    if (reconcile) clearTimeout(reconcile);
+    if (foregroundDraw) clearTimeout(foregroundDraw);
+    reconcile = undefined;
+    foregroundDraw = undefined;
+    lastVerifiedAt = undefined;
     replyTimeout = undefined;
     timer = undefined;
     retry = undefined;
@@ -558,9 +723,7 @@ export default function (pi: ExtensionAPI) {
     config = { ...defaults };
     ctx = context;
     try {
-      const input = JSON.parse(
-        await readFile(join(homedir(), ".pi/agent/subagent-cards.json"), "utf8"),
-      );
+      const input = JSON.parse(await readFile(join(getAgentDir(), "subagent-cards.json"), "utf8"));
       if (stopped || generation !== currentGeneration) return;
       for (const key of ["enabled", "animation", "metrics", "nerdFont"] as const)
         if (typeof input[key] === "boolean") config[key] = input[key];
@@ -593,6 +756,11 @@ export default function (pi: ExtensionAPI) {
     disposeReply = undefined;
     if (replyTimeout) clearTimeout(replyTimeout);
     if (retry) clearTimeout(retry);
+    if (reconcile) clearTimeout(reconcile);
+    if (foregroundDraw) clearTimeout(foregroundDraw);
+    reconcile = undefined;
+    foregroundDraw = undefined;
+    lastVerifiedAt = undefined;
     replyTimeout = undefined;
     retry = undefined;
     inFlight = false;
@@ -614,6 +782,12 @@ export default function (pi: ExtensionAPI) {
     if (retry) clearTimeout(retry);
     if (clock) clearInterval(clock);
     if (expiry) clearTimeout(expiry);
+    if (reconcile) clearTimeout(reconcile);
+    if (foregroundDraw) clearTimeout(foregroundDraw);
+    reconcile = undefined;
+    foregroundDraw = undefined;
+    requestRender = undefined;
+    lastVerifiedAt = undefined;
     replyTimeout = undefined;
     timer = undefined;
     retry = undefined;

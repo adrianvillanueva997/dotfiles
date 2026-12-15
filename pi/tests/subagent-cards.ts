@@ -43,6 +43,24 @@ export default function (pi: any) {
       assert.match(lines.join("\n"), /7 tools/);
       assert.match(lines.join("\n"), /activity 00:01 ago/);
     }
+    const wrapped = cardLines(
+      [
+        {
+          kind: "step",
+          label: "worker",
+          agent: "worker",
+          state: "running",
+          goal: "認証".repeat(60),
+          progressText: "進捗".repeat(60),
+        },
+      ],
+      40,
+      0,
+    );
+    assert.ok(wrapped.every((line) => visibleWidth(line) <= 40));
+    assert.equal(wrapped.filter((line) => line.includes("認証")).length, 2);
+    assert.equal(wrapped.filter((line) => line.includes("進捗")).length, 2);
+    assert.equal(wrapped.filter((line) => /認証|進捗/.test(line) && line.includes("…")).length, 2);
     assert.equal(
       visibleRoots([{ kind: "step", label: "paused", state: "paused", endedAt: 0 }], 999999).length,
       1,

@@ -8,11 +8,12 @@ import { stripVTControlCharacters } from "node:util";
 const source = stripTypeScriptTypes(
   readFileSync(new URL("../pi/.pi/agent/extensions/subagent-cards.ts", import.meta.url), "utf8"),
 )
-  .replace(/^import .*;\n/gm, "")
+  .replace(/^import [\s\S]*?;\n/gm, "")
   .replace(/^export default function/m, "function extension")
   .replace(/^export /gm, "");
 const sandbox = {
   stripVTControlCharacters,
+  wrapTextWithAnsi: (text, width) => text.match(new RegExp(`.{1,${width}}`, "gu")) ?? [],
   visibleWidth: (text) => [...stripVTControlCharacters(text)].length,
   truncateToWidth: (text, width, suffix = "") =>
     [...text].length > width ? [...text].slice(0, Math.max(0, width - 1)).join("") + suffix : text,
@@ -87,14 +88,18 @@ test("flattens host steps and scopes duplicate child IDs", () => {
   assert.notEqual(result[0].id, result[1].id);
 });
 
-function harness() {
+function harness(config) {
   let now = 1000,
     next = 0;
   const timers = new Map(),
     listeners = new Map(),
     handlers = new Map(),
     requests = [];
-  let widget;
+  let widget,
+    installs = 0,
+    renders = 0,
+    configPath;
+  const notifications = [];
   const schedule = (fn, delay, interval = false) => {
     const id = ++next;
     timers.set(id, { fn, at: now + delay, interval: interval ? delay : 0 });
@@ -120,9 +125,21 @@ function harness() {
     mode: "tui",
     ui: {
       setWidget(_name, value) {
-        widget = value;
+        if (value) installs++;
+        widget = value
+          ? value(
+              {
+                requestRender() {
+                  renders++;
+                },
+              },
+              { fg: (_color, text) => text },
+            )
+          : undefined;
       },
-      notify() {},
+      notify(message) {
+        notifications.push(message);
+      },
     },
   };
   const pi = {
@@ -136,12 +153,14 @@ function harness() {
     ...sandbox,
     Date: Clock,
     randomUUID: () => String(++next),
-    readFile: async () => {
+    readFile: async (path) => {
+      configPath = path;
+      if (config !== undefined) return config;
       const error = new Error("missing");
       error.code = "ENOENT";
       throw error;
     },
-    homedir: () => "/home",
+    getAgentDir: () => "/home/.pi/agent",
     join: (...parts) => parts.join("/"),
     setTimeout: (fn, ms) => schedule(fn, ms),
     clearTimeout: (id) => timers.delete(id),
@@ -153,6 +172,8 @@ function harness() {
   return {
     requests,
     listeners,
+    notifications,
+    stats: () => ({ installs, renders, configPath }),
     timers,
     bus,
     event: (name, value = {}) => handlers.get(name)(value, context),
@@ -177,12 +198,7 @@ function harness() {
         data: { asyncSnapshot: { version: 1, runs } },
       });
     },
-    lines: () =>
-      widget
-        ? widget(null, { fg: (_color, text) => text })
-            .render(100)
-            .join("\n")
-        : "",
+    lines: () => (widget ? widget.render(100).join("\n") : ""),
   };
 }
 
@@ -243,6 +259,7 @@ test("foreground final results reconcile by index, detach and expire", async () 
       },
     },
   });
+  h.advance(100);
   assert.match(h.lines(), /Tool: write/);
   assert.doesNotMatch(h.lines(), /scout/);
   h.event("tool_execution_end", {
@@ -363,8 +380,9 @@ test("completed foreground sibling does not reappear after retention or final re
       },
     });
   update();
+  h.advance(100);
   assert.match(h.lines(), /reviewer · completed/);
-  h.advance(15000);
+  h.advance(14900);
   assert.doesNotMatch(h.lines(), /reviewer/);
   update();
   assert.doesNotMatch(h.lines(), /reviewer/);
@@ -407,6 +425,60 @@ test("lifecycle event expedites stale retry and session tree cancels pending ret
   assert.equal(h.timers.size, 0);
 });
 
+test("periodic reconciliation recovers from lost lifecycle events", async () => {
+  const h = harness();
+  await h.event("session_start");
+  h.advance(250);
+  h.reply(h.requests[0], [{ id: "a", kind: "step", label: "worker", state: "running" }]);
+  h.advance(30250);
+  assert.equal(h.requests.length, 2);
+  h.reply(h.requests[1], []);
+  assert.equal(h.lines(), "");
+  h.event("session_shutdown");
+  assert.equal(h.timers.size, 0);
+});
+
+test("malformed snapshots and foreground updates do not crash or invent outcomes", async () => {
+  const h = harness();
+  await h.event("session_start");
+  h.advance(250);
+  h.reply(h.requests[0], [{ id: "a", kind: "step", label: "worker", state: "running" }]);
+  h.bus.emit("subagent:jobs-changed");
+  h.advance(250);
+  h.reply(h.requests[1], [null, 17]);
+  assert.match(h.lines(), /stale/);
+  h.event("tool_execution_update", {
+    toolName: "subagent",
+    toolCallId: "x",
+    partialResult: {
+      details: {
+        progress: [null, { index: 0, agent: "worker", status: "running", recentTools: {} }],
+      },
+    },
+  });
+  h.advance(100);
+  h.event("tool_execution_end", {
+    toolName: "subagent",
+    toolCallId: "x",
+    result: { details: { results: [null, { index: 0, agent: "worker" }] } },
+  });
+  assert.match(h.lines(), /worker · unknown/);
+  h.event("session_shutdown");
+  assert.equal(h.timers.size, 0);
+});
+
+test("compact mode shows attention and a single wide card uses full width", () => {
+  const worker = { kind: "step", label: "worker", agent: "worker", state: "paused" };
+  assert.match(
+    sandbox
+      .cardLines([worker], 80, 0, undefined, { ...sandbox.defaults, mode: "compact" })
+      .join(""),
+    /paused worker/,
+  );
+  const border = sandbox.cardLines([worker], 120, 0)[2];
+  assert.equal(sandbox.visibleWidth(border), 120);
+});
+
 test("terminal background without timestamp survives removal from the next snapshot", async () => {
   const h = harness();
   await h.event("session_start");
@@ -419,4 +491,146 @@ test("terminal background without timestamp survives removal from the next snaps
   h.advance(14750);
   assert.equal(h.lines(), "");
   h.event("session_shutdown");
+});
+
+test("goal and activity wrap within their row limits with truncation", () => {
+  const lines = sandbox.cardLines(
+    [
+      {
+        kind: "step",
+        label: "worker",
+        agent: "worker",
+        state: "running",
+        goal: "G".repeat(120),
+        progressText: "A".repeat(120),
+      },
+    ],
+    40,
+    0,
+  );
+  assert.equal(lines.filter((line) => line.includes("G".repeat(4))).length, 2);
+  assert.equal(lines.filter((line) => line.includes("A".repeat(4))).length, 2);
+  assert.equal(lines.filter((line) => /[GA]{4}/.test(line) && line.includes("…")).length, 2);
+  assert.ok(lines.every((line) => sandbox.visibleWidth(line) <= 40));
+});
+
+test("malformed mixed and nested snapshots retain the verified state", async () => {
+  const h = harness();
+  await h.event("session_start");
+  h.advance(250);
+  const run = { id: "a", kind: "step", label: "worker", state: "running", startedAt: 0 };
+  h.reply(h.requests[0], [run]);
+  h.advance(3000);
+  h.bus.emit("subagent:jobs-changed");
+  h.advance(250);
+  h.reply(h.requests[1], [{ ...run, children: [null] }, null]);
+  assert.match(h.lines(), /stale.*last known 00:01/);
+  h.advance(2000);
+  assert.match(h.lines(), /stale.*last known 00:01/);
+  h.event("session_shutdown");
+});
+
+test("malformed foreground fields are ignored and redraws are coalesced in one widget", async () => {
+  const h = harness();
+  await h.event("session_start");
+  const update = (extra = {}) =>
+    h.event("tool_execution_update", {
+      toolName: "subagent",
+      toolCallId: "x",
+      partialResult: {
+        details: {
+          progress: [
+            {
+              index: 0,
+              agent: "worker",
+              status: "running",
+              model: {},
+              currentTool: {},
+              task: {},
+              ...extra,
+            },
+          ],
+        },
+      },
+    });
+  update();
+  update();
+  assert.equal(h.stats().installs, 0);
+  h.advance(100);
+  assert.equal(h.stats().installs, 1);
+  update({ progressText: "new" });
+  update({ progressText: "latest" });
+  h.advance(100);
+  assert.equal(h.stats().installs, 1);
+  assert.equal(h.stats().renders, 1);
+  assert.match(h.lines(), /latest/);
+  h.event("tool_execution_end", {
+    toolName: "subagent",
+    toolCallId: "x",
+    result: { details: { results: [{ index: 0, agent: {}, exitCode: 0, finalOutput: {} }] } },
+  });
+  assert.match(h.lines(), /completed/);
+  h.event("session_shutdown");
+  assert.equal(h.timers.size, 0);
+});
+
+test("configured agent directory and invalid configuration", async () => {
+  const h = harness(
+    JSON.stringify({ mode: "compact", maxAgents: 0, nerdFont: false, refreshTimeoutMs: 100 }),
+  );
+  await h.event("session_start");
+  assert.equal(h.stats().configPath, "/home/.pi/agent/subagent-cards.json");
+  h.advance(250);
+  h.reply(h.requests[0], [{ kind: "step", label: "worker", state: "running" }]);
+  assert.match(h.lines(), /LEGION/);
+  assert.doesNotMatch(h.lines(), /╭/);
+  h.event("session_shutdown");
+  const bad = harness("{");
+  await bad.event("session_start");
+  assert.equal(bad.notifications.length, 1);
+  bad.advance(250);
+  bad.reply(bad.requests[0], [{ kind: "step", label: "worker", state: "running" }]);
+  assert.match(bad.lines(), /╭/);
+  bad.event("session_shutdown");
+  assert.equal(bad.timers.size, 0);
+});
+
+test("tree change and shutdown cancel queued foreground draws and reconciliation", async () => {
+  const h = harness();
+  await h.event("session_start");
+  h.advance(250);
+  h.reply(h.requests[0], [{ kind: "step", label: "worker", state: "running" }]);
+  h.event("tool_execution_update", {
+    toolName: "subagent",
+    toolCallId: "x",
+    partialResult: { details: { progress: [{ index: 0, agent: "worker", status: "running" }] } },
+  });
+  h.event("session_tree");
+  h.advance(250);
+  h.reply(h.requests[1], []);
+  h.advance(31000);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.lines(), "");
+  h.event("session_shutdown");
+  assert.equal(h.timers.size, 0);
+});
+
+test("configured timeout and retention control timers", async () => {
+  const h = harness(JSON.stringify({ refreshTimeoutMs: 100, completedRetentionMs: 200 }));
+  await h.event("session_start");
+  h.advance(250);
+  h.reply(h.requests[0], [{ kind: "step", label: "worker", state: "running" }]);
+  h.bus.emit("subagent:jobs-changed");
+  h.advance(350);
+  assert.match(h.lines(), /stale/);
+  h.event("tool_execution_end", {
+    toolName: "subagent",
+    toolCallId: "x",
+    result: { details: { results: [{ index: 0, agent: "reviewer", exitCode: 0 }] } },
+  });
+  assert.match(h.lines(), /reviewer · completed/);
+  h.advance(200);
+  assert.doesNotMatch(h.lines(), /reviewer/);
+  h.event("session_shutdown");
+  assert.equal(h.timers.size, 0);
 });
