@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 type Node = {
@@ -12,12 +15,68 @@ type Node = {
   startedAt?: number;
   endedAt?: number;
   progressText?: string;
-  activity?: { currentTool?: string; toolCount?: number };
-  lastTool?: string;
   goal?: string;
+  model?: string;
+  tokens?: number;
+  stale?: boolean;
+  foregroundEnded?: boolean;
+  parent?: string;
+  lastTool?: string;
+  result?: string;
+  activity?: { currentTool?: string; toolCount?: number; lastActivityAt?: number };
   children?: Node[];
 };
-
+type Config = {
+  enabled: boolean;
+  mode: "compact" | "detailed";
+  maxAgents: number;
+  completedRetentionMs: number;
+  failedRetentionMs: number;
+  animation: boolean;
+  animationIntervalMs: number;
+  metrics: boolean;
+  nerdFont: boolean;
+  icons: Record<string, string>;
+  refreshTimeoutMs: number;
+};
+const defaults: Config = {
+  enabled: true,
+  mode: "detailed",
+  maxAgents: 3,
+  completedRetentionMs: 15000,
+  failedRetentionMs: 120000,
+  animation: true,
+  animationIntervalMs: 1000,
+  metrics: true,
+  nerdFont: true,
+  icons: {},
+  refreshTimeoutMs: 5000,
+};
+const icons: Record<string, string> = {
+  scout: "\uf06e",
+  reviewer: "\uf05b",
+  worker: "\uf0ad",
+  researcher: "\uf02d",
+  oracle: "\uf0d0",
+  delegate: "\uf0c0",
+  "evidence-auditor": "\uf002",
+  "claude-code": "\uf120",
+  "claude-code-writer": "\uf040",
+  "codex-exec": "\uf121",
+  "codex-exec-writer": "\uf044",
+  "cursor-agent": "\uf245",
+  "cursor-agent-writer": "\uf11c",
+};
+const terminal = new Set([
+  "complete",
+  "completed",
+  "failed",
+  "rejected",
+  "stopped",
+  "partial",
+  "aborted",
+]);
+const failure = new Set(["failed", "rejected", "partial"]);
 function clean(text: unknown): string {
   return typeof text === "string"
     ? Array.from(stripVTControlCharacters(text), (char) => {
@@ -28,261 +87,544 @@ function clean(text: unknown): string {
         .trim()
     : "";
 }
-
-export function agentNodes(nodes: Node[]): Node[] {
-  return nodes.flatMap((node) => {
-    const children = agentNodes(node.children ?? []);
-    return children.length ? children : node.kind === "host-step" ? [] : [node];
+export function agentNodes(nodes: Node[], parent = "", path = ""): Node[] {
+  return nodes.flatMap<Node>((node, index) => {
+    const id = `${path}/${node.id ?? index}`;
+    const children = agentNodes(node.children ?? [], node.agent || parent, id).map((child) => ({
+      ...child,
+      endedAt: child.endedAt ?? (terminal.has(child.state) ? node.endedAt : undefined),
+    }));
+    return children.length
+      ? children
+      : node.kind === "host-step"
+        ? []
+        : [{ ...node, id, parent: parent || undefined }];
   });
 }
-
-export function rememberTools(
-  nodes: Node[],
-  previous: Map<string, string>,
-  current = new Map<string, string>(),
-  parent = "",
-): Node[] {
-  return nodes.map((node, index) => {
-    const key = `${parent}/${node.id ?? index}`;
-    const lastTool = node.activity?.currentTool || previous.get(key);
-    if (lastTool) current.set(key, lastTool);
-    return {
-      ...node,
-      lastTool,
-      children: node.children ? rememberTools(node.children, previous, current, key) : undefined,
-    };
-  });
+export function visibleRoots(roots: Node[], now: number, config: Config = defaults): Node[] {
+  return roots.filter(
+    (node) =>
+      (node.state === "paused" && !node.foregroundEnded) ||
+      (!terminal.has(node.state) && node.endedAt === undefined) ||
+      (node.endedAt !== undefined &&
+        now - node.endedAt <
+          (failure.has(node.state) ? config.failedRetentionMs : config.completedRetentionMs)),
+  );
 }
-
-const activities: Record<string, string> = {
-  read: "Reading files",
-  grep: "Searching files",
-  find: "Finding files",
-  ls: "Listing files",
-  bash: "Running a command",
-  edit: "Editing files",
-  write: "Writing files",
-  web_search: "Searching the web",
-};
-
-function activityText(node: Node): string {
-  if (node.progressText) return clean(node.progressText);
-  const tool = node.activity?.currentTool;
-  if (tool) return activities[tool] ?? `Using ${clean(tool)}`;
-  return node.state === "running" ? "Working" : node.state;
+function duration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const seconds = String(s % 60).padStart(2, "0");
+  return s < 3600
+    ? `${String(Math.floor(s / 60)).padStart(2, "0")}:${seconds}`
+    : `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${seconds}`;
 }
-
+function state(node: Node): string {
+  if (node.stale && !terminal.has(node.state)) return "stale";
+  if (node.state === "complete") return "completed";
+  if (node.state === "stopped" || node.state === "aborted") return "cancelled";
+  if (["queued", "pending"].includes(node.state)) return "queued";
+  return [
+    "running",
+    "waiting",
+    "blocked",
+    "paused",
+    "completed",
+    "failed",
+    "rejected",
+    "partial",
+  ].includes(node.state)
+    ? node.state
+    : "unknown";
+}
 type Paint = (state: string, line: string) => string;
 export function cardLines(
   nodes: Node[],
   width: number,
   now: number,
   paint: Paint = (_state, line) => line,
+  config: Config = defaults,
+  frame = 0,
 ): string[] {
-  if (!nodes.length || width < 4) return [];
-  const columns = width >= 72 ? Math.min(3, Math.floor((width + 1) / 36)) : 1;
-  const cardWidth = Math.floor((width - (columns - 1)) / columns);
+  if (!nodes.length || width < 1) return [];
+  const ordered = [...nodes].sort(
+    (a, b) =>
+      Number(["paused", "blocked", "stale"].includes(state(b))) -
+      Number(["paused", "blocked", "stale"].includes(state(a))),
+  );
+  const active = ordered.filter(
+    (n) => n.state === "paused" || (!terminal.has(n.state) && n.endedAt === undefined),
+  );
+  const finished = ordered
+    .filter((n) => n.state !== "paused" && (terminal.has(n.state) || n.endedAt !== undefined))
+    .sort((a, b) => Number(failure.has(b.state)) - Number(failure.has(a.state)));
+  const counts = `${active.filter((n) => state(n) === "running").length} running · ${active.filter((n) => state(n) === "queued").length} queued · ${finished.filter((n) => ["complete", "completed"].includes(n.state)).length} done · ${finished.filter((n) => failure.has(n.state)).length} failed`;
+  if (width < 24 || config.mode === "compact")
+    return [truncateToWidth(paint("accent", ` † THE LEGION · ${counts}`), width, "…")];
+  const lines = [paint("accent", " † THE LEGION · /subagents-fleet"), paint("dim", ` ${counts}`)];
+  const columns = width >= 72 ? Math.min(config.maxAgents, Math.floor((width + 1) / 36)) : 1;
+  const cardWidth = Math.floor((width - columns + 1) / columns);
   const inner = cardWidth - 4;
   const fit = (text: string) => {
     const value = truncateToWidth(clean(text), inner, "…");
     return value + " ".repeat(Math.max(0, inner - visibleWidth(value)));
   };
-  const lines = [" SUBAGENTS · /subagents-fleet for details"];
-  const active = nodes.filter(
-    (node) => !["complete", "completed", "failed", "rejected", "stopped"].includes(node.state),
-  );
-  const finished = nodes.filter((node) =>
-    ["complete", "completed", "failed", "rejected", "stopped"].includes(node.state),
-  );
-  for (let i = 0; i < Math.min(active.length, 9); i += columns) {
-    const cards = active.slice(i, Math.min(i + columns, 9)).map((node) => {
-      const end = node.endedAt ?? now;
+  for (let i = 0; i < Math.min(active.length, config.maxAgents); i += columns) {
+    const cards = active.slice(i, Math.min(i + columns, config.maxAgents)).map((node) => {
+      const status = state(node);
+      const glyph = config.nerdFont
+        ? config.icons[node.agent || ""] || icons[node.agent || ""] || "\uf013"
+        : "*";
+      const flame = status === "running" ? (config.nerdFont ? "\uf06d" : "*") : "";
       const elapsed =
-        node.startedAt !== undefined
-          ? ` · ${Math.max(0, Math.floor((end - node.startedAt) / 1000))}s`
-          : "";
-      const activity = activityText(node);
-      const counts =
-        node.activity?.toolCount !== undefined ? ` · ${node.activity.toolCount} tools` : "";
-      const goal = node.goal || (node.agent && node.label !== node.agent ? node.label : "");
-      const glyph =
-        node.state === "running"
-          ? "●"
-          : node.state === "complete" || node.state === "completed"
-            ? "✓"
-            : node.state === "failed" || node.state === "rejected"
-              ? "✗"
-              : "◌";
+        node.startedAt === undefined
+          ? ""
+          : ` · ${duration((node.endedAt ?? now) - node.startedAt)}`;
+      const activity =
+        clean(node.progressText) ||
+        (node.activity?.currentTool
+          ? `Tool: ${clean(node.activity.currentTool)}`
+          : node.lastTool
+            ? `Last: ${clean(node.lastTool)}`
+            : "");
+      const metrics = config.metrics
+        ? [
+            node.activity?.toolCount === undefined ? "" : `${node.activity.toolCount} tools`,
+            node.tokens === undefined ? "" : `${node.tokens} tokens`,
+            node.activity?.lastActivityAt === undefined
+              ? ""
+              : `activity ${duration(now - node.activity.lastActivityAt)} ago`,
+            node.model,
+            node.parent ? `parent ${node.parent}` : "",
+          ].filter((value): value is string => Boolean(value))
+        : [];
+      const goal = clean(node.goal || (node.agent && node.label !== node.agent ? node.label : ""));
+      const statusColor = ["failed", "rejected", "partial"].includes(status)
+        ? "error"
+        : ["paused", "blocked", "stale", "waiting"].includes(status)
+          ? "warning"
+          : "muted";
+      const head = `${paint("accent", clean(glyph))} ${paint("text", clean(node.agent || node.label))} · ${paint(statusColor, status)}${elapsed} ${paint(config.animation && frame % 2 ? "dim" : "accent", flame)}`;
+      const clipped = truncateToWidth(head, inner, "…");
+      const border = (text: string) =>
+        paint(status === "running" ? "borderAccent" : "borderMuted", text);
+      const row = (text: string, color: string) =>
+        `${border("│")} ${paint(color, fit(text))} ${border("│")}`;
+      const content: [string, string][] = [];
+      if (activity) content.push([activity, "muted"]);
+      if (goal) content.push([goal, "text"]);
+      for (const metric of metrics) {
+        const last = content.at(-1);
+        if (last?.[1] === "dim" && visibleWidth(`${last[0]} · ${metric}`) <= inner)
+          last[0] += ` · ${metric}`;
+        else if (content.length < 3) content.push([metric, "dim"]);
+      }
       return [
-        `╭${"─".repeat(cardWidth - 2)}╮`,
-        `│ ${fit(`${glyph} ${node.agent || node.label} · ${node.state}${elapsed}`)} │`,
-        `│ ${fit(goal || "Goal unavailable")} │`,
-        `│ ${fit(activity + counts)} │`,
-        `╰${"─".repeat(cardWidth - 2)}╯`,
-      ].map((line) => paint(node.state, line));
+        border(`╭${"─".repeat(cardWidth - 2)}╮`),
+        `${border("│")} ${clipped}${" ".repeat(Math.max(0, inner - visibleWidth(clipped)))} ${border("│")}`,
+        ...content.map(([text, color]) => row(text, color)),
+        ...Array.from({ length: 3 - content.length }, () => row("", "dim")),
+        border(`╰${"─".repeat(cardWidth - 2)}╯`),
+      ];
     });
-    for (let row = 0; row < 5; row++) lines.push(cards.map((card) => card[row]).join(" "));
+    for (let row = 0; row < 6; row++) lines.push(cards.map((card) => card[row]).join(" "));
   }
-  if (active.length > 9) lines.push(` +${active.length - 9} more · /subagents-fleet`);
-  for (const node of finished) {
-    const glyph = node.state === "complete" || node.state === "completed" ? "✓" : "✗";
-    const goal = node.goal || (node.agent && node.label !== node.agent ? node.label : "");
+  if (active.length > config.maxAgents)
+    lines.push(` +${active.length - config.maxAgents} more · /subagents-fleet`);
+  if (finished.length) lines.push(paint("accent", " † RECENT SUMMONINGS"));
+  for (const node of finished.slice(0, 3)) {
+    const elapsed =
+      node.startedAt !== undefined && node.endedAt !== undefined
+        ? ` · ${duration(node.endedAt - node.startedAt)}`
+        : "";
+    const color = failure.has(node.state)
+      ? "error"
+      : ["complete", "completed"].includes(node.state)
+        ? "success"
+        : "muted";
+    const marker = failure.has(node.state)
+      ? "!"
+      : ["complete", "completed"].includes(node.state)
+        ? "✓"
+        : "·";
     lines.push(
       paint(
-        node.state,
-        ` ${glyph} ${clean(node.agent || node.label)} · ${node.state}${goal ? ` · ${clean(goal)}` : ""}`,
+        color,
+        ` ${marker} ${clean(node.agent || node.label)} · ${state(node)}${elapsed}${node.activity?.toolCount === undefined ? "" : ` · ${node.activity.toolCount} tools`}${node.result ? ` · ${clean(node.result)}` : ""}`,
       ),
     );
   }
+  if (finished.length > 3) lines.push(` +${finished.length - 3} recent · /subagents-fleet`);
   return lines.map((line) => truncateToWidth(line, width, "…"));
-}
-
-export function visibleRoots(roots: Node[], now: number): Node[] {
-  return roots.filter(
-    (run) =>
-      ["running", "queued", "paused"].includes(run.state) ||
-      (run.endedAt !== undefined && now - run.endedAt < 10000),
-  );
 }
 
 export default function (pi: ExtensionAPI) {
   let ctx: ExtensionContext | undefined;
+  let config = { ...defaults };
   let roots: Node[] = [];
-  let foreground = new Map<string, Node[]>();
-  let recentTools = new Map<string, string>();
+  const foreground = new Map<string, Node[]>();
+  const foregroundEndedAt = new Map<string, Map<string, number>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
-  let inFlight = false;
-  let dirty = false;
-  let disposeReply: (() => void) | undefined;
   let replyTimeout: ReturnType<typeof setTimeout> | undefined;
-
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  let unsubscribers: (() => void)[] = [];
+  let disposeReply: (() => void) | undefined;
+  let inFlight = false,
+    dirty = false,
+    stopped = false,
+    frame = 0;
   const draw = () => {
     if (ctx?.mode !== "tui") return;
-    const display = [...agentNodes(visibleRoots(roots, Date.now())), ...foreground.values()].flat();
-    if (!display.length) {
-      if (clock) clearInterval(clock);
-      clock = undefined;
-      return ctx.ui.setWidget("subagent-cards", undefined);
+    const now = Date.now();
+    for (const [id, nodes] of foreground) {
+      const retained = visibleRoots(nodes, now, config);
+      if (retained.length) foreground.set(id, retained);
+      else foreground.delete(id);
     }
-    if (!clock) clock = setInterval(draw, 1000);
+    const display = [...visibleRoots(roots, now, config), ...[...foreground.values()].flat()];
+    if (!config.enabled || !display.length) {
+      if (clock) clearInterval(clock);
+      if (expiry) clearTimeout(expiry);
+      clock = undefined;
+      expiry = undefined;
+      ctx.ui.setWidget("subagent-cards", undefined);
+      return;
+    }
+    const running = display.some((node) => state(node) === "running");
+    if (running && !clock)
+      clock = setInterval(
+        () => {
+          frame++;
+          draw();
+        },
+        Math.max(250, config.animationIntervalMs),
+      );
+    if (!running && clock) {
+      clearInterval(clock);
+      clock = undefined;
+    }
+    if (expiry) clearTimeout(expiry);
+    const deadlines = display
+      .filter(
+        (node) => (node.state !== "paused" || node.foregroundEnded) && node.endedAt !== undefined,
+      )
+      .map(
+        (node) =>
+          node.endedAt! +
+          (failure.has(node.state) ? config.failedRetentionMs : config.completedRetentionMs),
+      );
+    expiry = deadlines.length
+      ? setTimeout(draw, Math.max(1, Math.min(...deadlines) - now))
+      : undefined;
     ctx.ui.setWidget("subagent-cards", (_tui, theme) => ({
       render: (width) =>
-        cardLines(display, width, Date.now(), (state, line) =>
-          theme.fg(
-            state === "failed" || state === "rejected"
-              ? "error"
-              : state === "complete" || state === "completed"
-                ? "success"
-                : state === "paused" || state === "stopped"
-                  ? "warning"
-                  : "muted",
-            line,
-          ),
-        ).map((line, index) => (index === 0 ? theme.fg("accent", line) : line)),
+        cardLines(
+          display,
+          width,
+          Date.now(),
+          (color, line) => theme.fg(color as any, line),
+          config,
+          frame,
+        ),
       invalidate() {},
     }));
   };
-  const refresh = () => {
-    if (!ctx || ctx.mode !== "tui") return;
-    if (inFlight) {
-      dirty = true;
-      return;
-    }
-    inFlight = true;
-    const requestId = randomUUID();
-    disposeReply = pi.events.on(`subagents:rpc:v1:reply:${requestId}`, (reply: any) => {
-      disposeReply?.();
-      disposeReply = undefined;
-      if (replyTimeout) clearTimeout(replyTimeout);
-      replyTimeout = undefined;
-      inFlight = false;
-      if (
-        reply?.success &&
-        reply.data?.asyncSnapshot?.version === 1 &&
-        Array.isArray(reply.data.asyncSnapshot.runs)
-      ) {
-        const current = new Map<string, string>();
-        roots = rememberTools(
-          visibleRoots(reply.data.asyncSnapshot.runs, Date.now()),
-          recentTools,
-          current,
-        );
-        recentTools = current;
-        draw();
-      }
-      if (dirty) {
-        dirty = false;
-        schedule();
-      }
-    });
-    replyTimeout = setTimeout(() => {
-      disposeReply?.();
-      disposeReply = undefined;
-      replyTimeout = undefined;
-      inFlight = false;
-      roots = [];
-      draw();
-      if (dirty) {
-        dirty = false;
-        schedule();
-      }
-    }, 5000);
-    pi.events.emit("subagents:rpc:v1:request", { version: 1, requestId, method: "status" });
-  };
   const schedule = () => {
+    if (stopped || ctx?.mode !== "tui") return;
+    if (retry) clearTimeout(retry);
+    retry = undefined;
     if (timer) return;
     timer = setTimeout(() => {
       timer = undefined;
       refresh();
     }, 250);
   };
-  const unsubscribe = pi.events.on("subagent:jobs-changed", schedule);
-  const unsubscribeReady = pi.events.on("subagents:rpc:v1:ready", schedule);
+  const refresh = () => {
+    if (!ctx || stopped) return;
+    if (inFlight) {
+      dirty = true;
+      return;
+    }
+    inFlight = true;
+    const requestId = randomUUID();
+    const requestGeneration = generation;
+    const finish = (reply?: any) => {
+      if (!inFlight || stopped || requestGeneration !== generation) return;
+      disposeReply?.();
+      disposeReply = undefined;
+      if (replyTimeout) clearTimeout(replyTimeout);
+      replyTimeout = undefined;
+      inFlight = false;
+      const success =
+        reply?.success &&
+        reply.data?.asyncSnapshot?.version === 1 &&
+        Array.isArray(reply.data.asyncSnapshot.runs);
+      if (success) {
+        const next: Node[] = agentNodes(reply.data.asyncSnapshot.runs).map((node) => {
+          const previous = roots.find((item) => item.id === node.id);
+          return {
+            ...node,
+            endedAt:
+              node.endedAt ??
+              (terminal.has(node.state)
+                ? ((previous && terminal.has(previous.state) ? previous.endedAt : undefined) ??
+                  Date.now())
+                : undefined),
+            lastTool: node.activity?.currentTool || previous?.lastTool,
+          };
+        });
+        const ids = new Set(next.map((node) => node.id));
+        roots = [
+          ...next,
+          ...visibleRoots(roots, Date.now(), config).filter(
+            (node) => terminal.has(node.state) && node.id && !ids.has(node.id),
+          ),
+        ].slice(0, 200);
+      } else
+        roots = roots.map((node) => ({
+          ...node,
+          stale: true,
+          children: node.children?.map(markStale),
+        }));
+      draw();
+      if (dirty) {
+        dirty = false;
+        schedule();
+      } else if (
+        !success &&
+        roots.some(
+          (node) =>
+            node.stale &&
+            !terminal.has(node.state) &&
+            (node.state === "paused" || node.endedAt === undefined),
+        )
+      ) {
+        retry = setTimeout(() => {
+          retry = undefined;
+          schedule();
+        }, 5000);
+      }
+    };
+    const markStale = (node: Node): Node => ({
+      ...node,
+      stale: true,
+      children: node.children?.map(markStale),
+    });
+    disposeReply = pi.events.on(`subagents:rpc:v1:reply:${requestId}`, finish);
+    replyTimeout = setTimeout(() => finish(), config.refreshTimeoutMs);
+    pi.events.emit("subagents:rpc:v1:request", { version: 1, requestId, method: "status" });
+  };
+  const eventNames = [
+    "subagent:jobs-changed",
+    "subagent:async-started",
+    "subagent:async-complete",
+    "subagent:child-status",
+    "subagent:process-terminal",
+    "subagents:rpc:v1:ready",
+  ];
   pi.on("tool_execution_update", (event, context) => {
-    if (context.mode !== "tui" || event.toolName !== "subagent") return;
+    if (stopped || context.mode !== "tui" || event.toolName !== "subagent") return;
     const progress = (event.partialResult.details as { progress?: any[] } | undefined)?.progress;
     if (!Array.isArray(progress) || !progress.length) return;
     ctx = context;
+    const previous = foreground.get(event.toolCallId) ?? [];
+    const endedAt = foregroundEndedAt.get(event.toolCallId) ?? new Map<string, number>();
+    foregroundEndedAt.set(event.toolCallId, endedAt);
+    for (const p of progress) {
+      const id = String(p.index);
+      if (terminal.has(p.status) && !endedAt.has(id)) endedAt.set(id, Date.now());
+    }
     foreground.set(
       event.toolCallId,
-      progress.map((p) => ({
-        kind: "step",
-        id: String(p.index),
-        agent: p.agent,
-        label: p.agent,
-        goal: p.task,
-        state: p.status,
-        startedAt: typeof p.durationMs === "number" ? Date.now() - p.durationMs : undefined,
-        progressText: p.progressText,
-        activity: { currentTool: p.currentTool, toolCount: p.toolCount },
-        lastTool: p.recentTools?.at(-1)?.tool,
-      })),
+      progress
+        .filter((p) => p.status !== "detached")
+        .map((p) => ({
+          kind: "step",
+          id: String(p.index),
+          agent: p.agent,
+          label: p.agent || "agent",
+          goal: p.task,
+          state: p.status,
+          startedAt: typeof p.durationMs === "number" ? Date.now() - p.durationMs : undefined,
+          endedAt: terminal.has(p.status) ? endedAt.get(String(p.index)) : undefined,
+          progressText: p.progressText,
+          model: p.model,
+          tokens: typeof p.tokens === "number" ? p.tokens : undefined,
+          lastTool:
+            p.currentTool ||
+            p.recentTools?.at(-1)?.tool ||
+            previous.find((node) => node.id === String(p.index))?.lastTool,
+          result: p.error,
+          activity: {
+            currentTool: p.currentTool,
+            toolCount: p.toolCount,
+            lastActivityAt: p.lastActivityAt,
+          },
+        })),
     );
+
     draw();
   });
   pi.on("tool_execution_end", (event) => {
-    if (event.toolName === "subagent" && foreground.delete(event.toolCallId)) draw();
+    if (stopped || event.toolName !== "subagent") return;
+    const results = (event.result?.details as { results?: any[] } | undefined)?.results;
+    const endedAt = foregroundEndedAt.get(event.toolCallId);
+    foregroundEndedAt.delete(event.toolCallId);
+    const nodes = foreground.get(event.toolCallId) ?? [];
+    for (const result of Array.isArray(results) ? results : []) {
+      if (result.agent && !nodes.some((node) => node.id === String(result.index)))
+        nodes.push({
+          kind: "step",
+          id: String(result.index),
+          agent: result.agent,
+          label: result.agent,
+          state: "unknown",
+        });
+    }
+    if (!nodes.length) return;
+    foreground.set(
+      event.toolCallId,
+      nodes
+        .filter(
+          (node) =>
+            node.state !== "detached" &&
+            !(
+              Array.isArray(results) &&
+              results.find((item) => String(item.index) === node.id)?.detached
+            ),
+        )
+        .map((node) => {
+          const result = Array.isArray(results)
+            ? results.find((item) => String(item.index) === node.id)
+            : undefined;
+          const finalState = result
+            ? result.interrupted
+              ? "paused"
+              : result.stopped
+                ? "stopped"
+                : result.acceptance?.status === "rejected"
+                  ? "rejected"
+                  : result.timedOut || result.exitCode !== 0
+                    ? "failed"
+                    : "completed"
+            : terminal.has(node.state)
+              ? node.state
+              : event.isError
+                ? "failed"
+                : "unknown";
+          return {
+            ...node,
+            state: finalState,
+            result: result?.error || result?.finalOutput || node.result,
+            endedAt: node.endedAt ?? endedAt?.get(node.id!) ?? Date.now(),
+            foregroundEnded: finalState === "paused",
+          };
+        }),
+    );
+    draw();
   });
-  pi.on("session_start", (_event, context) => {
-    ctx = context;
-    schedule();
+  pi.registerCommand("subagent-cards", {
+    description: "Toggle subagent cards or set compact/detailed mode",
+    handler: async (args, context) => {
+      if (args.trim() === "compact" || args.trim() === "detailed") {
+        config.mode = args.trim() as Config["mode"];
+        config.enabled = true;
+      } else config.enabled = !config.enabled;
+      ctx = context;
+      draw();
+    },
   });
-  pi.on("session_tree", () => {
+  pi.on("session_start", async (_event, context) => {
+    stopped = false;
+    const currentGeneration = ++generation;
+    disposeReply?.();
+    disposeReply = undefined;
+    if (replyTimeout) clearTimeout(replyTimeout);
+    if (timer) clearTimeout(timer);
+    if (retry) clearTimeout(retry);
+    replyTimeout = undefined;
+    timer = undefined;
+    retry = undefined;
+    inFlight = false;
+    dirty = false;
     roots = [];
     foreground.clear();
-    recentTools.clear();
+    foregroundEndedAt.clear();
+    draw();
+    unsubscribers.forEach((unsubscribe) => unsubscribe());
+    unsubscribers = eventNames.map((event) => pi.events.on(event, schedule));
+    config = { ...defaults };
+    ctx = context;
+    try {
+      const input = JSON.parse(
+        await readFile(join(homedir(), ".pi/agent/subagent-cards.json"), "utf8"),
+      );
+      if (stopped || generation !== currentGeneration) return;
+      for (const key of ["enabled", "animation", "metrics", "nerdFont"] as const)
+        if (typeof input[key] === "boolean") config[key] = input[key];
+      if (input.mode === "compact" || input.mode === "detailed") config.mode = input.mode;
+      for (const key of [
+        "maxAgents",
+        "completedRetentionMs",
+        "failedRetentionMs",
+        "animationIntervalMs",
+        "refreshTimeoutMs",
+      ] as const)
+        if (Number.isFinite(input[key]) && input[key] >= (key === "maxAgents" ? 1 : 0))
+          config[key] = Math.min(key === "maxAgents" ? 20 : 86400000, Math.floor(input[key]));
+      if (input.icons && typeof input.icons === "object" && !Array.isArray(input.icons))
+        config.icons = Object.fromEntries(
+          Object.entries(input.icons).filter(
+            (entry): entry is [string, string] =>
+              typeof entry[1] === "string" && entry[1].length <= 8,
+          ),
+        );
+    } catch (error: any) {
+      if (!stopped && generation === currentGeneration && error?.code !== "ENOENT")
+        context.ui.notify("Invalid subagent-cards.json; using defaults", "warning");
+    }
+    if (!stopped && generation === currentGeneration) schedule();
+  });
+  pi.on("session_tree", () => {
+    generation++;
+    disposeReply?.();
+    disposeReply = undefined;
+    if (replyTimeout) clearTimeout(replyTimeout);
+    if (retry) clearTimeout(retry);
+    replyTimeout = undefined;
+    retry = undefined;
+    inFlight = false;
+    dirty = false;
+    roots = [];
+    foreground.clear();
+    foregroundEndedAt.clear();
     draw();
     schedule();
   });
   pi.on("session_shutdown", () => {
-    unsubscribe();
-    unsubscribeReady();
+    stopped = true;
+    generation++;
+    unsubscribers.forEach((unsubscribe) => unsubscribe());
+    unsubscribers = [];
     disposeReply?.();
     if (replyTimeout) clearTimeout(replyTimeout);
     if (timer) clearTimeout(timer);
+    if (retry) clearTimeout(retry);
     if (clock) clearInterval(clock);
+    if (expiry) clearTimeout(expiry);
+    replyTimeout = undefined;
+    timer = undefined;
+    retry = undefined;
+    clock = undefined;
+    expiry = undefined;
+    inFlight = false;
+    dirty = false;
     if (ctx?.mode === "tui") ctx.ui.setWidget("subagent-cards", undefined);
     ctx = undefined;
+    roots = [];
+    foreground.clear();
+    foregroundEndedAt.clear();
   });
 }
